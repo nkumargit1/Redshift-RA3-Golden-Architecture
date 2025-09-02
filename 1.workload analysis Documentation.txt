@@ -1,0 +1,124 @@
+**workload analysis** for a 2-node RA3.4XL Redshift cluster that’s hitting >100% CPU and disk, in order to decide whether to **scale up** (upgrade nodes) or **scale out** (add another datashared cluster for heavy workloads).
+
+Here’s a **comprehensive checklist** of what you’ll need to collect and analyze:
+
+---
+
+## 🔹 1. Cluster Performance Metrics (CloudWatch + System Tables)
+
+You need to start with **cluster-level metrics**:
+
+* **CPU Utilization** (CloudWatch + `STL_WLM_QUERY` execution times)
+* **Disk usage / IOPS**
+
+  * `DiskSpaceUsedPct` (CloudWatch)
+  * Temporary storage usage (`SVL_QUERY_SUMMARY` → `is_diskbased`)
+* **Concurrency Scaling usage** (if enabled)
+* **Commit queue / lock contention**
+
+  * `STV_RECENTS`, `STV_LOCKS`
+* **Network throughput** (if queries are doing massive data shuffle / joins)
+* **Queue wait times**
+
+  * `WLMQueueWaitTime` metrics
+
+---
+
+## 🔹 2. Workload Management (WLM) Analysis
+
+Check if queues are overloaded:
+
+* `STL_WLM_QUERY` → Query execution vs queue wait times
+* `STL_WLM_SERVICE_CLASS_CONFIG` → Current WLM setup
+* Look for queries spending **more time waiting than executing**
+* Identify if short queries are blocked by long-running heavy queries
+
+---
+
+## 🔹 3. Query-Level Analysis
+
+Check which queries are **driving CPU/disk**:
+
+* `SVL_QUERY_REPORT` → Query step breakdown (CPU vs disk vs network)
+* `SVL_QUERY_SUMMARY` → Disk-based operations (spill to disk due to insufficient memory)
+* `STL_ALERT_EVENT_LOG` → Alerts like "Query exceeded disk-based threshold"
+* `STL_EXPLAIN` → Execution plan (look for broadcasts, redistribute joins, sequential scans)
+
+Key red flags:
+
+* Large fact table joins without proper dist/sort keys
+* Skewed joins (check `SVL_QUERY_SUMMARY` → `is_rrscan`, `is_broadcast`)
+* Queries spilling to disk (`workmem` exhausted)
+* Full table scans due to missing sort key / filter pushdown
+
+---
+
+## 🔹 4. Table-Level Analysis
+
+Some issues may be **data model related**:
+
+* **Skew check**:
+
+  * `SVV_TABLE_INFO` → Look at `skew_sortkey`, `skew_rows`
+* **Vacuum/Analyze status**:
+
+  * `SVV_TABLE_INFO` → `unsorted_pct`, `stats_off`
+* **Distribution key effectiveness**
+
+  * Are joins happening on same dist key?
+  * Are fact tables evenly distributed?
+* **Data size trends** (growth, leading to more disk pressure)
+
+---
+
+## 🔹 5. Workload Attribution (Which Teams / Queries?)
+
+Since client suspects certain teams:
+
+* Enable **Redshift Audit Logging** → check which user/team is submitting queries
+* Analyze `STL_QUERY` by `userid` / `service_class`
+* Check which schemas are being accessed most during peak load
+* Identify **Top 10 queries/users consuming cluster resources**
+
+---
+
+## 🔹 6. Concurrency & Scaling Options
+
+* Check if concurrency scaling is enabled (and being used effectively)
+* If certain teams run heavy analytical queries, **data sharing strategy** can isolate workloads
+* Compare "scale up" (RA3.4XL → RA3.16XL) vs "scale out" (new cluster + datasharing) costs
+
+---
+
+## 🔹 7. System Logs to Collect
+
+* **System tables**:
+
+  * `STL_QUERY`, `STL_QUERY_REPORT`, `STL_WLM_QUERY`
+  * `SVL_QUERY_SUMMARY`, `SVL_QUERY_REPORT`
+  * `STL_ALERT_EVENT_LOG`
+  * `STV_BLOCKLIST`, `STV_RECENTS`, `STV_SESSIONS`
+  * `SVV_TABLE_INFO`
+* **CloudWatch Metrics**:
+
+  * CPU Utilization, Disk Usage %, QueryDuration, ConcurrencyScalingUsage
+* **Audit Logs** (S3): For user attribution
+
+---
+
+## 🔹 8. Decision-Making Factors
+
+After analysis, answer these:
+
+* Is CPU/disk spike due to **bad queries / data model inefficiency**?
+  👉 Fix schema, optimize queries, tune WLM
+* Is it due to **one specific team’s workload**?
+  👉 Move them to a datashared cluster
+* Is the cluster consistently hitting hardware limits across workloads?
+  👉 Upgrade to bigger nodes (RA3.16XL / RA3.48XL)
+
+---
+
+✅ So the analysis will need **query-level logs, WLM stats, CloudWatch metrics, table health checks, and user attribution**.
+
+

@@ -1,0 +1,126 @@
+**final consolidated workflow (Step 1–5)**.
+This will act as a **ready-made analysis plan** for your client to decide between **scaling up** (bigger RA3 nodes) or **scaling out** (datashare for heavy teams).
+
+---
+
+# 🔹 Redshift Workload Analysis Plan for 2-node RA3.4XL
+
+## Step 1: Cluster-Level Performance Metrics
+
+**Objective:** Check overall cluster health (CPU, Disk, Queue waits).
+Run:
+
+* **Query execution vs queue wait times** (`stl_wlm_query`)
+* **Disk spills** (`svl_query_summary`)
+* **Top CPU consumers** (`svl_query_report`)
+* **I/O heavy queries** (`svl_query_report`)
+* **Active queries** (`stv_recents`)
+* **Blocking queries** (`stv_locks`)
+
+📌 **Decision Point 1**:
+
+* If cluster shows **CPU/Disk 100% across most workloads** → scaling up is likely needed.
+* If spikes come from **specific queries/users only** → continue to Step 2–5 for workload isolation.
+
+---
+
+## Step 2: WLM Queue Analysis
+
+**Objective:** Check if workloads are properly managed by queues.
+Run:
+
+* **WLM config check** (`stl_wlm_service_class_config`)
+* **Queue utilization & wait times** (`stl_wlm_query`)
+* **Queued vs running queries snapshot** (`stv_recents`)
+* **Aborted queries by WLM**
+* **Top users per queue**
+
+📌 **Decision Point 2**:
+
+* If queries spend **more time waiting than executing** → tune WLM (allocate more memory/slots).
+* If one queue (say ETL team) dominates → isolate them in datashared cluster.
+
+---
+
+## Step 3: Query-Level Deep Dive
+
+**Objective:** Identify bad queries driving CPU/disk usage.
+Run:
+
+* **Top CPU/I/O queries** (`stl_query + svl_query_report`)
+* **Disk spills** (`svl_query_summary`)
+* **Skewed joins** (row skew > 10x)
+* **Full table scans** (missing filters/sort keys)
+* **Execution plans** (`stl_explain`)
+* **Redistribution joins** (bad dist keys)
+
+📌 **Decision Point 3**:
+
+* If queries are inefficient (bad joins, scans, redistributions) → fix SQL or schema, not cluster size.
+* If queries are optimal but still overwhelming cluster → consider scaling up/out.
+
+---
+
+## Step 4: Table-Level Health Checks
+
+**Objective:** Verify data model health.
+Run:
+
+* **Table skew, stats\_off, unsorted %** (`svv_table_info`)
+* **Top storage consumers**
+* **Vacuum/Analyze history**
+* **Distribution key effectiveness**
+* **Table growth trends**
+
+📌 **Decision Point 4**:
+
+* If tables show **high skew, unsorted %, or stale stats** → maintenance/ redesign is needed.
+* If data is healthy but still causing pressure → workload isolation or scaling is next.
+
+---
+
+## Step 5: User & Team Attribution
+
+**Objective:** Map workloads back to business teams.
+Run:
+
+* **Top users by execution time**
+* **Top users by disk spills / CPU**
+* **Schema-level workload attribution**
+* **Peak hour usage by user**
+* **Schema ownership mapping**
+
+📌 **Decision Point 5**:
+
+* If **one/two teams dominate workload** → move them to a **datashared cluster**. -- (new project started)
+* If **all teams consume evenly** → upgrade to **RA3.16XL / RA3.48XL**.
+
+---
+
+# 🔹 Final Decision Framework
+
+✅ **Option A – Scale Up (Bigger Nodes)**
+
+* CPU/Disk consistently at >90% across all teams
+* Queries well-optimized, tables healthy
+* Growth is expected across the board
+
+✅ **Option B – Scale Out (Datashare for Teams)**
+
+* Only certain teams/schemas spike workload
+* Heavy queries from few users dominate cluster
+* Business wants workload isolation (e.g., Reporting vs ETL teams)
+
+✅ **Option C – Optimize First (Before Spending)**
+
+* High skew / bad distribution keys
+* Queries spilling due to poor SQL patterns
+* Tables with outdated stats / high unsorted %
+
+---
+
+⚡ **How to Present to Client**
+
+1. **Show data** → Top 10 queries/users causing 80% load
+2. **Highlight root cause** → Query inefficiency vs table health vs cluster limits
+3. **Recommend action** → Optimize → then Scale Up or Scale Out depending on findings

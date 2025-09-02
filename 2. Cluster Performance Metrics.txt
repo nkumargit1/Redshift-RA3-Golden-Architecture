@@ -1,0 +1,176 @@
+**Step 1: Cluster Performance Metrics**.
+Here’s a set of **SQL queries** you should run inside your Redshift cluster to get **CPU, disk, queue wait times, and concurrency insights**.
+
+---
+
+# 🔹 Step 1 – Cluster Performance Queries
+
+### 1. Recent Queries & Execution Stats
+
+```sql
+SELECT q.userid,
+       u.usename,
+       q.query,
+       q.service_class AS queue,
+       q.starttime,
+       q.endtime,
+       q.aborted,
+       q.total_exec_time/1000000 AS exec_time_sec,
+       q.queue_time/1000000 AS queue_wait_sec
+FROM stl_wlm_query q
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+ORDER BY exec_time_sec DESC
+LIMIT 50;
+```
+
+👉 Shows queries, users, queue, execution time vs **queue wait time**. Helps identify if queues are overloaded.
+
+---
+
+### 2. Queue Wait Time & Execution by Service Class (WLM)
+
+```sql
+SELECT service_class,
+       COUNT(*) AS queries,
+       SUM(total_exec_time)/1000000 AS total_exec_time_sec,
+       SUM(queue_time)/1000000 AS total_queue_wait_sec,
+       AVG(queue_time)/1000000 AS avg_queue_wait_sec
+FROM stl_wlm_query
+WHERE starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY service_class
+ORDER BY total_queue_wait_sec DESC;
+```
+
+👉 Highlights **which WLM queue is overloaded**.
+
+---
+
+### 3. Queries Spilling to Disk
+
+```sql
+SELECT qs.userid,
+       u.usename,
+       qs.query,
+       qs.is_diskbased,
+       qs.rows,
+       qs.workmem,
+       qs.starttime
+FROM svl_query_summary qs
+JOIN pg_user u ON qs.userid = u.usesysid
+WHERE qs.is_diskbased = 't'
+  AND qs.starttime >= GETDATE() - INTERVAL '1 day'
+ORDER BY qs.rows DESC
+LIMIT 50;
+```
+
+👉 Finds **queries that spilled to disk**, consuming I/O.
+
+---
+
+### 4. Queries Consuming Highest CPU
+
+```sql
+SELECT userid,
+       query,
+       SUM(cpu_time)/1000000 AS total_cpu_sec,
+       COUNT(*) AS steps
+FROM svl_query_report
+WHERE starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY userid, query
+ORDER BY total_cpu_sec DESC
+LIMIT 20;
+```
+
+👉 Identifies top queries responsible for **CPU pressure**.
+
+---
+
+### 5. Queries Generating Heavy I/O
+
+```sql
+SELECT userid,
+       query,
+       SUM(bytes)/1024/1024/1024 AS total_gb_scanned,
+       COUNT(*) AS steps
+FROM svl_query_report
+WHERE starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY userid, query
+ORDER BY total_gb_scanned DESC
+LIMIT 20;
+```
+
+👉 Pinpoints queries doing large scans and stressing **disk subsystem**.
+
+---
+
+### 6. Active Queries (Current Load Snapshot)
+
+```sql
+SELECT pid,
+       user_name,
+       db,
+       state,
+       query,
+       start_time,
+       queue_start_time,
+       exec_start_time
+FROM stv_recents
+WHERE state = 'Running';
+```
+
+👉 Gives a **real-time view of running queries**.
+
+---
+
+### 7. Lock Contention (Blocking Queries)
+
+```sql
+SELECT l.pid AS waiting_pid,
+       l.user_name AS waiting_user,
+       b.pid AS blocking_pid,
+       b.user_name AS blocking_user,
+       l.relation,
+       l.lock_mode
+FROM stv_locks l
+JOIN stv_locks b
+  ON l.relation = b.relation
+ AND l.transaction != b.transaction
+WHERE NOT l.granted;
+```
+
+👉 Shows if locks are blocking queries and contributing to high CPU/disk.
+
+---
+
+### 8. Top Users by Resource Consumption
+
+```sql
+SELECT q.userid,
+       u.usename,
+       COUNT(*) AS queries,
+       SUM(q.total_exec_time)/1000000 AS total_exec_time_sec,
+       SUM(q.queue_time)/1000000 AS total_queue_wait_sec
+FROM stl_wlm_query q
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY q.userid, u.usename
+ORDER BY total_exec_time_sec DESC
+LIMIT 10;
+```
+
+👉 Helps **attribute resource consumption to specific teams/users**.
+
+---
+
+✅ These queries cover:
+
+* Execution time vs queue wait
+* Disk spills
+* CPU usage
+* I/O usage
+* Running queries
+* Lock contention
+* Top resource-heavy users
+
+

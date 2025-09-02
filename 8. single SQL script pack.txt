@@ -1,0 +1,201 @@
+**single SQL script pack** that you can run in Redshift to get a **consolidated workload analysis report**.
+
+This script will cover:
+
+* Cluster metrics
+* WLM queues
+* Query-level issues
+* Table health
+* User/team attribution
+
+You can run it step by step, or combine into a stored procedure.
+
+---
+
+# 🔹 Redshift Workload Analysis – SQL Script Pack
+
+```sql
+-- ============================================================
+-- STEP 1: CLUSTER PERFORMANCE (CPU, DISK, QUEUE WAITS)
+-- ============================================================
+
+-- Top 20 queries by execution time and queue wait
+SELECT q.userid,
+       u.usename,
+       q.query,
+       q.service_class AS queue,
+       q.total_exec_time/1000000 AS exec_time_sec,
+       q.queue_time/1000000 AS queue_wait_sec,
+       q.aborted,
+       q.starttime,
+       q.endtime
+FROM stl_wlm_query q
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+ORDER BY exec_time_sec DESC
+LIMIT 20;
+
+-- Queries spilling to disk
+SELECT u.usename,
+       q.query,
+       q.starttime,
+       SUM(s.rows) AS rows_processed,
+       SUM(s.workmem/1024/1024) AS temp_space_mb
+FROM stl_query q
+JOIN svl_query_summary s ON q.query = s.query
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE s.is_diskbased = 't'
+  AND q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY u.usename, q.query, q.starttime
+ORDER BY temp_space_mb DESC
+LIMIT 20;
+
+-- Top CPU consumers
+SELECT u.usename,
+       q.query,
+       SUM(r.cpu_time)/1000000 AS cpu_sec
+FROM stl_query q
+JOIN svl_query_report r ON q.query = r.query
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY u.usename, q.query
+ORDER BY cpu_sec DESC
+LIMIT 20;
+
+-- ============================================================
+-- STEP 2: WLM QUEUE ANALYSIS
+-- ============================================================
+
+-- Queue utilization
+SELECT service_class,
+       COUNT(*) AS total_queries,
+       SUM(queue_time)/1000000 AS total_wait_sec,
+       SUM(total_exec_time)/1000000 AS total_exec_sec,
+       AVG(queue_time)/1000000 AS avg_wait_sec,
+       AVG(total_exec_time)/1000000 AS avg_exec_sec
+FROM stl_wlm_query
+WHERE starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY service_class
+ORDER BY total_wait_sec DESC;
+
+-- Queries aborted by WLM
+SELECT q.service_class,
+       u.usename,
+       COUNT(*) AS aborted_queries
+FROM stl_wlm_query q
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.aborted = 1
+  AND q.starttime >= GETDATE() - INTERVAL '7 days'
+GROUP BY q.service_class, u.usename
+ORDER BY aborted_queries DESC;
+
+-- ============================================================
+-- STEP 3: QUERY-LEVEL ISSUES
+-- ============================================================
+
+-- Skewed joins (row skew > 10x)
+SELECT q.query,
+       u.usename,
+       MAX(s.rows) AS max_rows,
+       MIN(s.rows) AS min_rows,
+       (MAX(s.rows)::DECIMAL / NULLIF(MIN(s.rows),0)) AS skew_ratio
+FROM stl_query q
+JOIN svl_query_summary s ON q.query = s.query
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY q.query, u.usename
+HAVING (MAX(s.rows)::DECIMAL / NULLIF(MIN(s.rows),0)) > 10
+ORDER BY skew_ratio DESC
+LIMIT 20;
+
+-- Queries scanning entire tables
+SELECT q.query,
+       u.usename,
+       t.name AS table_name,
+       s.rows
+FROM stl_query q
+JOIN svl_query_summary s ON q.query = s.query
+JOIN stv_tbl_perm t ON s.tbl = t.id
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+  AND s.is_rrscan = 't'
+ORDER BY s.rows DESC
+LIMIT 20;
+
+-- ============================================================
+-- STEP 4: TABLE-LEVEL HEALTH
+-- ============================================================
+
+-- Skew, unsorted %, stats_off
+SELECT "schema" || '.' || "table" AS table_name,
+       size/1024 AS size_gb,
+       skew_rows,
+       skew_sortkey,
+       unsorted AS unsorted_pct,
+       stats_off,
+       last_vacuum,
+       last_analyze
+FROM svv_table_info
+ORDER BY size_gb DESC
+LIMIT 20;
+
+-- Tables with outdated stats
+SELECT "schema" || '.' || "table" AS table_name,
+       stats_off
+FROM svv_table_info
+WHERE stats_off > 10
+ORDER BY stats_off DESC
+LIMIT 20;
+
+-- ============================================================
+-- STEP 5: USER & TEAM ATTRIBUTION
+-- ============================================================
+
+-- Top users by execution time
+SELECT u.usename,
+       COUNT(*) AS queries,
+       SUM(q.total_exec_time)/1000000 AS total_exec_time_sec,
+       AVG(q.total_exec_time)/1000000 AS avg_exec_time_sec
+FROM stl_wlm_query q
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY u.usename
+ORDER BY total_exec_time_sec DESC
+LIMIT 20;
+
+-- Top users by disk spills
+SELECT u.usename,
+       COUNT(DISTINCT q.query) AS queries_spilled,
+       SUM(s.workmem/1024/1024) AS total_temp_mb
+FROM stl_query q
+JOIN svl_query_summary s ON q.query = s.query
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE s.is_diskbased = 't'
+  AND q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY u.usename
+ORDER BY total_temp_mb DESC
+LIMIT 20;
+
+-- Schema ownership mapping
+SELECT nspname AS schema_name,
+       u.usename AS owner
+FROM pg_namespace n
+JOIN pg_user u ON n.nspowner = u.usesysid
+ORDER BY schema_name;
+```
+
+---
+
+# 🔹 How to Use
+
+1. Run **Step 1–5** in order.
+2. Export results to **Excel/Sheets** for easy presentation.
+3. Summarize findings:
+
+   * Cluster-wide pressure? → Scale Up
+   * Specific users/schemas causing spikes? → Datashare isolation
+   * Skewed tables / outdated stats? → Optimize first
+
+---
+
+

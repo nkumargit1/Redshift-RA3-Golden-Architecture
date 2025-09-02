@@ -1,0 +1,167 @@
+**Step 5: User & Team Attribution Pack**.
+
+This step focuses on **mapping workload/resource usage back to users, groups, and schemas**, so you can pinpoint **which teams are responsible for CPU/disk pressure**.
+
+---
+
+# 🔹 Step 5 – User & Team Attribution Queries
+
+### 1. Top Users by Query Execution Time
+
+```sql
+SELECT q.userid,
+       u.usename,
+       COUNT(*) AS queries,
+       SUM(q.total_exec_time)/1000000 AS total_exec_time_sec,
+       AVG(q.total_exec_time)/1000000 AS avg_exec_time_sec
+FROM stl_wlm_query q
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY q.userid, u.usename
+ORDER BY total_exec_time_sec DESC
+LIMIT 20;
+```
+
+👉 Identifies **users consuming the most execution time**.
+
+---
+
+### 2. Top Users by Disk Spills
+
+```sql
+SELECT u.usename,
+       COUNT(DISTINCT q.query) AS queries_spilled,
+       SUM(s.rows) AS rows_processed,
+       SUM(s.workmem/1024/1024) AS total_temp_mb
+FROM stl_query q
+JOIN svl_query_summary s ON q.query = s.query
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE s.is_diskbased = 't'
+  AND q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY u.usename
+ORDER BY total_temp_mb DESC
+LIMIT 20;
+```
+
+👉 Finds **users causing most disk-based queries**.
+
+---
+
+### 3. Top Users by CPU Usage
+
+```sql
+SELECT u.usename,
+       SUM(r.cpu_time)/1000000 AS total_cpu_sec,
+       COUNT(DISTINCT q.query) AS queries
+FROM stl_query q
+JOIN svl_query_report r ON q.query = r.query
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY u.usename
+ORDER BY total_cpu_sec DESC
+LIMIT 20;
+```
+
+👉 Identifies **users responsible for high CPU usage**.
+
+---
+
+### 4. Top Schemas Accessed (By Query Volume)
+
+```sql
+SELECT q.userid,
+       u.usename,
+       s.name AS schema_name,
+       COUNT(*) AS queries
+FROM stl_query q
+JOIN pg_user u ON q.userid = u.usesysid
+JOIN pg_namespace s ON q.schema = s.oid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY q.userid, u.usename, s.name
+ORDER BY queries DESC
+LIMIT 20;
+```
+
+👉 Tells you which **schemas are most active**, and by which users.
+
+---
+
+### 5. Queries Per User by WLM Queue
+
+```sql
+SELECT q.service_class,
+       u.usename,
+       COUNT(*) AS queries,
+       SUM(q.total_exec_time)/1000000 AS total_exec_time_sec,
+       SUM(q.queue_time)/1000000 AS total_queue_wait_sec
+FROM stl_wlm_query q
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY q.service_class, u.usename
+ORDER BY total_exec_time_sec DESC
+LIMIT 20;
+```
+
+👉 Shows **user activity across different queues**.
+
+---
+
+### 6. Queries Aborted by User
+
+```sql
+SELECT u.usename,
+       COUNT(*) AS aborted_queries
+FROM stl_query q
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.aborted = 1
+  AND q.starttime >= GETDATE() - INTERVAL '7 days'
+GROUP BY u.usename
+ORDER BY aborted_queries DESC;
+```
+
+👉 Finds users with queries being **killed by WLM/system**.
+
+---
+
+### 7. Peak-Hour Usage by User
+
+```sql
+SELECT u.usename,
+       DATE_TRUNC('hour', q.starttime) AS hour,
+       COUNT(*) AS queries,
+       SUM(q.total_exec_time)/1000000 AS total_exec_time_sec
+FROM stl_query q
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY u.usename, hour
+ORDER BY hour, total_exec_time_sec DESC;
+```
+
+👉 Helps identify **which users spike workload during peak hours**.
+
+---
+
+### 8. Schema Ownership (for Team Attribution)
+
+```sql
+SELECT nspname AS schema_name,
+       usename AS owner
+FROM pg_namespace n
+JOIN pg_user u ON n.nspowner = u.usesysid
+ORDER BY schema_name;
+```
+
+👉 Maps **schemas → owners (teams/users)** so you can attribute queries by schema usage.
+
+---
+
+✅ With these queries you can:
+
+* Attribute **CPU, disk, queue usage** to users/teams
+* Identify **which schemas are driving workload**
+* Detect **specific teams that cause peak spikes**
+* Build a case for **moving heavy teams to a datashared cluster**
+
+---
+
+Do you want me to now prepare a **final consolidated workflow** (Step 1–5) with exact order of execution & decision points (scale up vs datashare), so you can present it as a **ready-made analysis plan** to your client?

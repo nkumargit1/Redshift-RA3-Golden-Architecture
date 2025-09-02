@@ -1,0 +1,197 @@
+**Step 3: Query-Level Deep Dive**.
+
+This step focuses on analyzing **query execution plans, joins, skew, disk spills, and inefficiencies** that cause high CPU/disk usage in Redshift.
+
+---
+
+# 🔹 Step 3 – Query-Level Analysis Queries
+
+### 1. Top Resource-Consuming Queries (CPU, I/O, Execution Time)
+
+```sql
+SELECT q.userid,
+       u.usename,
+       q.query,
+       q.service_class,
+       q.total_exec_time/1000000 AS exec_time_sec,
+       SUM(r.cpu_time)/1000000 AS cpu_sec,
+       SUM(r.blocks_read) AS blocks_read,
+       SUM(r.bytes/1024/1024/1024) AS gb_scanned
+FROM stl_query q
+JOIN svl_query_report r ON q.query = r.query
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY q.userid, u.usename, q.query, q.service_class, q.total_exec_time
+ORDER BY cpu_sec DESC
+LIMIT 20;
+```
+
+👉 Identifies the **heaviest queries** by CPU & I/O.
+
+---
+
+### 2. Queries with Disk Spills
+
+```sql
+SELECT q.userid,
+       u.usename,
+       q.query,
+       q.starttime,
+       q.endtime,
+       SUM(CASE WHEN s.is_diskbased = 't' THEN 1 ELSE 0 END) AS spilled_steps,
+       SUM(s.rows) AS rows_processed
+FROM stl_query q
+JOIN svl_query_summary s ON q.query = s.query
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY q.userid, u.usename, q.query, q.starttime, q.endtime
+HAVING SUM(CASE WHEN s.is_diskbased = 't' THEN 1 ELSE 0 END) > 0
+ORDER BY spilled_steps DESC
+LIMIT 20;
+```
+
+👉 Finds queries **spilling intermediate results to disk**.
+
+---
+
+### 3. Queries with Skewed Joins
+
+```sql
+SELECT q.query,
+       u.usename,
+       q.starttime,
+       MAX(s.rows) AS max_rows_processed,
+       MIN(s.rows) AS min_rows_processed,
+       (MAX(s.rows)::DECIMAL / NULLIF(MIN(s.rows),0)) AS skew_ratio
+FROM stl_query q
+JOIN svl_query_summary s ON q.query = s.query
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY q.query, u.usename, q.starttime
+HAVING (MAX(s.rows)::DECIMAL / NULLIF(MIN(s.rows),0)) > 10
+ORDER BY skew_ratio DESC
+LIMIT 20;
+```
+
+👉 Detects queries with **row skew > 10x**, usually from poor distribution key choice.
+
+---
+
+### 4. Top Queries Doing Full Table Scans
+
+```sql
+SELECT q.query,
+       u.usename,
+       t.name AS table_name,
+       s.rows,
+       s.workmem,
+       s.is_rrscan
+FROM stl_query q
+JOIN svl_query_summary s ON q.query = s.query
+JOIN pg_user u ON q.userid = u.usesysid
+JOIN stv_tbl_perm t ON s.tbl = t.id
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+  AND s.is_rrscan = 't'
+ORDER BY s.rows DESC
+LIMIT 20;
+```
+
+👉 Finds queries scanning **entire tables** (bad filters, missing sort keys).
+
+---
+
+### 5. Query Step Breakdown (CPU vs Network vs I/O)
+
+```sql
+SELECT query,
+       step,
+       SUM(cpu_time)/1000000 AS cpu_sec,
+       SUM(blocks_read) AS blocks_read,
+       SUM(bytes/1024/1024/1024) AS gb_scanned,
+       SUM(rows) AS rows_processed
+FROM svl_query_report
+WHERE starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY query, step
+ORDER BY cpu_sec DESC
+LIMIT 20;
+```
+
+👉 Breaks queries into steps to see **where time is spent** (CPU, disk, or network).
+
+---
+
+### 6. Longest Running Queries with Explain Plan
+
+```sql
+SELECT q.query,
+       u.usename,
+       q.starttime,
+       q.endtime,
+       q.total_exec_time/1000000 AS exec_time_sec,
+       e."sequence",
+       e."nodeid",
+       e."parentid",
+       e."plannode"
+FROM stl_query q
+JOIN stl_explain e ON q.query = e.query
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+ORDER BY exec_time_sec DESC
+LIMIT 50;
+```
+
+👉 Extracts **execution plans** for the longest running queries.
+
+---
+
+### 7. Queries with Data Redistribution (Expensive Joins)
+
+```sql
+SELECT q.query,
+       u.usename,
+       COUNT(*) AS redistributed_steps
+FROM stl_query q
+JOIN svl_query_summary s ON q.query = s.query
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE s.is_replicated = 'f'
+  AND s.is_broadcast = 'f'
+  AND q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY q.query, u.usename
+ORDER BY redistributed_steps DESC
+LIMIT 20;
+```
+
+👉 Identifies queries that **shuffle data between nodes** (bad dist keys).
+
+---
+
+### 8. Top 10 Queries by Temporary Storage Usage
+
+```sql
+SELECT q.query,
+       u.usename,
+       SUM(s.workmem/1024/1024) AS temp_mem_mb,
+       SUM(s.rows) AS rows_processed
+FROM stl_query q
+JOIN svl_query_summary s ON q.query = s.query
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY q.query, u.usename
+ORDER BY temp_mem_mb DESC
+LIMIT 10;
+```
+
+👉 Finds queries using **huge temp space** (can drive disk to 100%).
+
+---
+
+✅ With these queries, you’ll be able to:
+
+* Find **heavy queries** by CPU/disk
+* Detect **disk spills** and **skewed joins**
+* Catch **bad scans and redistributions**
+* Drill into **execution plans** for root cause
+
+---
+
+Would you like me to also prepare **Step 4: Table-Level Health Checks** (skew, vacuum, analyze, unsorted %, stats) so you’ll know if the problem is **queries** or **data model**?

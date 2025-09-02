@@ -1,0 +1,159 @@
+**Step 4: Table-Level Health Checks**.
+
+This step checks if your **data model or table health** is the root cause of CPU/disk pressure (skew, stats, unsorted %, vacuum, etc.).
+
+---
+
+# 🔹 Step 4 – Table-Level Health Checks
+
+### 1. Table Skew (Row Distribution Across Slices)
+
+```sql
+SELECT "schema" || '.' || "table" AS table_name,
+       size AS table_size_mb,
+       skew_rows,
+       skew_sortkey,
+       unsorted AS unsorted_pct,
+       stats_off
+FROM svv_table_info
+ORDER BY skew_rows DESC
+LIMIT 20;
+```
+
+👉 Finds tables with **row distribution skew** (bad dist keys), high **unsorted %**, or **outdated stats**.
+
+---
+
+### 2. Top Tables by Disk Usage
+
+```sql
+SELECT "schema" || '.' || "table" AS table_name,
+       size/1024 AS size_gb,
+       pct_of_total AS pct_of_total_storage
+FROM svv_table_info
+ORDER BY size DESC
+LIMIT 20;
+```
+
+👉 Identifies the **largest tables** consuming disk.
+
+---
+
+### 3. Tables with Outdated Statistics
+
+```sql
+SELECT "schema" || '.' || "table" AS table_name,
+       stats_off
+FROM svv_table_info
+WHERE stats_off > 10
+ORDER BY stats_off DESC
+LIMIT 20;
+```
+
+👉 Shows tables with **>10% stats off** → queries may pick bad execution plans.
+
+---
+
+### 4. Tables with High Unsorted %
+
+```sql
+SELECT "schema" || '.' || "table" AS table_name,
+       unsorted AS unsorted_pct
+FROM svv_table_info
+WHERE unsorted > 20
+ORDER BY unsorted DESC
+LIMIT 20;
+```
+
+👉 Finds tables that need **VACUUM** because sort keys are not being maintained.
+
+---
+
+### 5. Distribution Key Effectiveness
+
+```sql
+SELECT q.query,
+       u.usename,
+       t."schema" || '.' || t."table" AS table_name,
+       s.rows,
+       s.is_rrscan,
+       s.is_broadcast,
+       s.is_replicated
+FROM stl_query q
+JOIN svl_query_summary s ON q.query = s.query
+JOIN stv_tbl_perm t ON s.tbl = t.id
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+  AND (s.is_broadcast = 't' OR s.is_replicated = 't')
+ORDER BY s.rows DESC
+LIMIT 20;
+```
+
+👉 Finds queries doing **broadcast/repartition joins** → dist keys not aligned.
+
+---
+
+### 6. Vacuum/Analyze Status (Maintenance Check)
+
+```sql
+SELECT "schema" || '.' || "table" AS table_name,
+       tbl,
+       last_vacuum,
+       last_analyze
+FROM svv_table_info
+ORDER BY last_analyze ASC
+LIMIT 20;
+```
+
+👉 Finds tables that haven’t been **vacuumed or analyzed** in a long time.
+
+---
+
+### 7. Top Skewed Tables by Data Distribution
+
+```sql
+SELECT "schema" || '.' || "table" AS table_name,
+       skew_rows,
+       skew_sortkey,
+       CASE 
+         WHEN skew_rows > 2 THEN 'High Row Skew'
+         WHEN skew_sortkey > 2 THEN 'High Sortkey Skew'
+         ELSE 'OK'
+       END AS skew_status
+FROM svv_table_info
+WHERE skew_rows > 2 OR skew_sortkey > 2
+ORDER BY skew_rows DESC
+LIMIT 20;
+```
+
+👉 Quickly flags tables with **bad data distribution**.
+
+---
+
+### 8. Table Growth Over Time (Storage Trend)
+
+```sql
+SELECT name AS table_name,
+       SUM(capacity)/1024/1024 AS size_mb,
+       MAX(used)/1024/1024 AS used_mb,
+       MIN(used)/1024/1024 AS min_used_mb,
+       MAX(used)/1024/1024 - MIN(used)/1024/1024 AS growth_mb
+FROM stv_blocklist
+JOIN stv_tbl_perm p ON blocklist.tbl = p.id
+GROUP BY name
+ORDER BY growth_mb DESC
+LIMIT 20;
+```
+
+👉 Helps detect **tables growing rapidly**, possibly causing disk spikes.
+
+---
+
+✅ With these, you’ll know:
+
+* Which tables are **skewed / bloated / unsorted**
+* Whether **vacuum & analyze** are needed
+* If **distribution keys** are driving data shuffling
+* Which tables are **causing disk growth**
+
+

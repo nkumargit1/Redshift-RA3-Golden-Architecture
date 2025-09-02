@@ -1,0 +1,217 @@
+ **stored procedure** that runs all the analysis queries automatically and stores the results into reporting tables. This way, you don’t need to re-run queries manually — you’ll have a daily workload analysis snapshot.
+
+---
+
+# 🔹 Redshift Stored Procedure for Workload Analysis
+
+We’ll create:
+
+1. **Schema:** `workload_analysis`
+2. **Tables:** Store results of each analysis (queries, WLM, tables, users).
+3. **Procedure:** `sp_run_workload_analysis` — inserts daily snapshots.
+
+---
+
+## 1. Create Schema
+
+```sql
+CREATE SCHEMA IF NOT EXISTS workload_analysis;
+```
+
+---
+
+## 2. Create Reporting Tables
+
+```sql
+-- Cluster Queries
+CREATE TABLE IF NOT EXISTS workload_analysis.query_perf (
+    run_date     date,
+    userid       int,
+    username     varchar(100),
+    query_id     bigint,
+    queue        int,
+    exec_time_sec float,
+    queue_wait_sec float,
+    aborted      int,
+    starttime    timestamp,
+    endtime      timestamp
+);
+
+-- Disk Spills
+CREATE TABLE IF NOT EXISTS workload_analysis.query_spills (
+    run_date     date,
+    username     varchar(100),
+    query_id     bigint,
+    starttime    timestamp,
+    rows_processed bigint,
+    temp_space_mb float
+);
+
+-- CPU Consumers
+CREATE TABLE IF NOT EXISTS workload_analysis.query_cpu (
+    run_date     date,
+    username     varchar(100),
+    query_id     bigint,
+    cpu_sec      float
+);
+
+-- WLM Queues
+CREATE TABLE IF NOT EXISTS workload_analysis.wlm_summary (
+    run_date     date,
+    service_class int,
+    total_queries int,
+    total_wait_sec float,
+    total_exec_sec float,
+    avg_wait_sec float,
+    avg_exec_sec float
+);
+
+-- Table Health
+CREATE TABLE IF NOT EXISTS workload_analysis.table_health (
+    run_date     date,
+    table_name   varchar(500),
+    size_gb      float,
+    skew_rows    float,
+    skew_sortkey float,
+    unsorted_pct float,
+    stats_off    float,
+    last_vacuum  timestamp,
+    last_analyze timestamp
+);
+
+-- User Stats
+CREATE TABLE IF NOT EXISTS workload_analysis.user_summary (
+    run_date     date,
+    username     varchar(100),
+    queries      int,
+    total_exec_time_sec float,
+    avg_exec_time_sec float
+);
+```
+
+---
+
+## 3. Stored Procedure
+
+```sql
+CREATE OR REPLACE PROCEDURE workload_analysis.sp_run_workload_analysis()
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    run_date date := current_date;
+BEGIN
+
+    -- Clean existing snapshot for today
+    DELETE FROM workload_analysis.query_perf WHERE run_date = run_date;
+    DELETE FROM workload_analysis.query_spills WHERE run_date = run_date;
+    DELETE FROM workload_analysis.query_cpu WHERE run_date = run_date;
+    DELETE FROM workload_analysis.wlm_summary WHERE run_date = run_date;
+    DELETE FROM workload_analysis.table_health WHERE run_date = run_date;
+    DELETE FROM workload_analysis.user_summary WHERE run_date = run_date;
+
+    -- Query Performance
+    INSERT INTO workload_analysis.query_perf
+    SELECT run_date,
+           q.userid,
+           u.usename,
+           q.query,
+           q.service_class,
+           q.total_exec_time/1000000,
+           q.queue_time/1000000,
+           q.aborted,
+           q.starttime,
+           q.endtime
+    FROM stl_wlm_query q
+    JOIN pg_user u ON q.userid = u.usesysid
+    WHERE q.starttime >= GETDATE() - INTERVAL '1 day';
+
+    -- Disk Spills
+    INSERT INTO workload_analysis.query_spills
+    SELECT run_date,
+           u.usename,
+           q.query,
+           q.starttime,
+           SUM(s.rows),
+           SUM(s.workmem/1024/1024)
+    FROM stl_query q
+    JOIN svl_query_summary s ON q.query = s.query
+    JOIN pg_user u ON q.userid = u.usesysid
+    WHERE s.is_diskbased = 't'
+      AND q.starttime >= GETDATE() - INTERVAL '1 day'
+    GROUP BY u.usename, q.query, q.starttime;
+
+    -- CPU Usage
+    INSERT INTO workload_analysis.query_cpu
+    SELECT run_date,
+           u.usename,
+           q.query,
+           SUM(r.cpu_time)/1000000
+    FROM stl_query q
+    JOIN svl_query_report r ON q.query = r.query
+    JOIN pg_user u ON q.userid = u.usesysid
+    WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+    GROUP BY u.usename, q.query;
+
+    -- WLM Queue Summary
+    INSERT INTO workload_analysis.wlm_summary
+    SELECT run_date,
+           service_class,
+           COUNT(*),
+           SUM(queue_time)/1000000,
+           SUM(total_exec_time)/1000000,
+           AVG(queue_time)/1000000,
+           AVG(total_exec_time)/1000000
+    FROM stl_wlm_query
+    WHERE starttime >= GETDATE() - INTERVAL '1 day'
+    GROUP BY service_class;
+
+    -- Table Health
+    INSERT INTO workload_analysis.table_health
+    SELECT run_date,
+           "schema" || '.' || "table",
+           size/1024,
+           skew_rows,
+           skew_sortkey,
+           unsorted,
+           stats_off,
+           last_vacuum,
+           last_analyze
+    FROM svv_table_info;
+
+    -- User Summary
+    INSERT INTO workload_analysis.user_summary
+    SELECT run_date,
+           u.usename,
+           COUNT(*),
+           SUM(q.total_exec_time)/1000000,
+           AVG(q.total_exec_time)/1000000
+    FROM stl_wlm_query q
+    JOIN pg_user u ON q.userid = u.usesysid
+    WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+    GROUP BY u.usename;
+
+END;
+$$;
+```
+
+---
+
+## 4. Run the Procedure
+
+```sql
+CALL workload_analysis.sp_run_workload_analysis();
+```
+
+This will snapshot yesterday’s workload and store it in the reporting tables.
+
+---
+
+## 5. Next Steps
+
+* Schedule this proc daily using **Amazon EventBridge + Lambda** or a **Redshift scheduled query**.
+* Connect your BI tool (QuickSight, Tableau, Power BI) to the `workload_analysis` schema.
+* Build dashboards: **Top Users, Top Queries, WLM Waits, Table Health**.
+
+---
+
+

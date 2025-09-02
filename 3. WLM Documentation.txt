@@ -1,0 +1,157 @@
+**Step 2: WLM (Workload Management) Deep Dive**.
+This step focuses on checking **queue health, slot allocation, and workload distribution** to see if WLM misconfiguration is causing the cluster stress.
+
+---
+
+# 🔹 Step 2 – WLM Queue Analysis Queries
+
+### 1. Current WLM Configuration (Service Classes)
+
+```sql
+SELECT service_class,
+       service_class_type,
+       num_query_tasks,
+       concurrency_scaling_status,
+       memory_percent_to_use
+FROM stl_wlm_service_class_config
+ORDER BY service_class;
+```
+
+👉 Shows **how many slots, concurrency, and memory** each queue gets. Helps check if queues are under/over-provisioned.
+
+---
+
+### 2. Queue Utilization & Waits
+
+```sql
+SELECT service_class,
+       COUNT(*) AS total_queries,
+       SUM(queue_time)/1000000 AS total_wait_sec,
+       AVG(queue_time)/1000000 AS avg_wait_sec,
+       SUM(total_exec_time)/1000000 AS total_exec_sec,
+       AVG(total_exec_time)/1000000 AS avg_exec_sec
+FROM stl_wlm_query
+WHERE starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY service_class
+ORDER BY total_wait_sec DESC;
+```
+
+👉 Shows which queues are **waiting the longest** vs executing.
+
+---
+
+### 3. Longest Running Queries in Each Queue
+
+```sql
+SELECT q.service_class,
+       u.usename,
+       q.query,
+       q.total_exec_time/1000000 AS exec_sec,
+       q.queue_time/1000000 AS wait_sec,
+       q.starttime,
+       q.endtime
+FROM stl_wlm_query q
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+ORDER BY exec_sec DESC
+LIMIT 20;
+```
+
+👉 Highlights **long-running queries** hogging slots.
+
+---
+
+### 4. Average Query Concurrency per Queue
+
+```sql
+SELECT service_class,
+       COUNT(DISTINCT query) AS queries_executed,
+       COUNT(DISTINCT slot_count) AS distinct_slot_counts,
+       AVG(slot_count) AS avg_slots_used
+FROM stl_wlm_query
+WHERE starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY service_class
+ORDER BY avg_slots_used DESC;
+```
+
+👉 Shows how many **slots queries typically consume** per queue.
+
+---
+
+### 5. Queries Queued vs Running Snapshot
+
+```sql
+SELECT service_class,
+       state,
+       COUNT(*) AS query_count
+FROM stv_recents
+GROUP BY service_class, state
+ORDER BY query_count DESC;
+```
+
+👉 Real-time view of **queued vs running queries** by WLM service class.
+
+---
+
+### 6. Queries Aborted (WLM Queue Pressure)
+
+```sql
+SELECT q.service_class,
+       u.usename,
+       COUNT(*) AS aborted_queries
+FROM stl_wlm_query q
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.aborted = 1
+  AND q.starttime >= GETDATE() - INTERVAL '7 days'
+GROUP BY q.service_class, u.usename
+ORDER BY aborted_queries DESC;
+```
+
+👉 Tells you if **WLM killed queries** due to queue overload.
+
+---
+
+### 7. Top Users Per Queue
+
+```sql
+SELECT q.service_class,
+       u.usename,
+       COUNT(*) AS queries,
+       SUM(total_exec_time)/1000000 AS total_exec_time_sec,
+       SUM(queue_time)/1000000 AS total_wait_time_sec
+FROM stl_wlm_query q
+JOIN pg_user u ON q.userid = u.usesysid
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY q.service_class, u.usename
+ORDER BY total_exec_time_sec DESC
+LIMIT 20;
+```
+
+👉 Shows which **users are dominating specific queues**.
+
+---
+
+### 8. WLM Queue Spill to Disk Analysis
+
+```sql
+SELECT q.service_class,
+       COUNT(*) AS total_queries,
+       SUM(CASE WHEN s.is_diskbased = 't' THEN 1 ELSE 0 END) AS spilled_queries
+FROM stl_wlm_query q
+JOIN svl_query_summary s ON q.query = s.query
+WHERE q.starttime >= GETDATE() - INTERVAL '1 day'
+GROUP BY q.service_class
+ORDER BY spilled_queries DESC;
+```
+
+👉 Finds which **queues are spilling most often** (disk-based queries).
+
+---
+
+✅ With these queries you’ll be able to:
+
+* Check **queue configuration** (slots, memory)
+* See which queues are overloaded or underutilized
+* Identify **long-running / disk-spilling queries per queue**
+* Attribute issues to **users or workloads inside queues**
+
